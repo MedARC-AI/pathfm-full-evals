@@ -17,9 +17,10 @@ BENCHMARKS = {
 }
 PYTHON_PROTOCOL_FILES = [
     "run_manifest.py", "cptac_eval.py", "hest_eval.py", "pathorob_eval.py", "thunder_eval.py",
+    "thunder_numerics.py",
 ]
 PATCH_FILES = ["thunder.patch", "hest.patch", "patho_bench.patch", "pathorob.patch"]
-TUNING_SETTINGS = {"EXTRACTION_BATCH", "ATTACK_BATCH"}
+TUNING_SETTINGS = {"EXTRACTION_BATCH"}
 
 
 def _sha256(path):
@@ -45,7 +46,12 @@ def read_model_settings(model_path=REPO_ROOT / "model.py"):
     assert isinstance(settings["MODEL_NAME"], str)
     assert settings["MODEL_NAME"] == os.path.basename(settings["MODEL_NAME"])
     assert settings["MODEL_NAME"] not in ("", ".", "..")
-    assert settings["EXTRACTION_BATCH"] > 0 and settings["ATTACK_BATCH"] > 0
+    assert settings["EXTRACTION_BATCH"] > 0
+    # The PGD batch changes THUNDER adversarial results, so it is not a model.py tuning knob.
+    assert "ATTACK_BATCH" not in settings, (
+        "remove ATTACK_BATCH from model.py: THUNDER PGD uses the upstream fp32 / batch 8 "
+        "(override with THUNDER_ATTACK_BATCH, see thunder_numerics.py)"
+    )
     return settings
 
 

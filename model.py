@@ -9,7 +9,6 @@ from torchvision import transforms
 CHECKPOINT = "/data/USER/nanopath/main/RUN/latest.pt"
 MODEL_NAME = "replace-with-unique-model-name"
 EXTRACTION_BATCH = 2048
-ATTACK_BATCH = 512
 
 
 class EvalModel(torch.nn.Module):

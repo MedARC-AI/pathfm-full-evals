@@ -58,15 +58,17 @@ For another standard Nanopath run, change the literals at the top:
 CHECKPOINT = "/data/alice/nanopath/main/my-run/latest.pt"
 MODEL_NAME = "my-run-fp16"
 EXTRACTION_BATCH = 1024
-ATTACK_BATCH = 128
 ```
 
-Encoder inference uses fp16. A full H-Optimus-0 control reproduced THUNDER calibration
-ECE at `3.981`, which rounds to the published `4.0`.
+Encoder inference uses fp16, except THUNDER's PGD attack, which runs in fp32 with attack
+batch 8 like upstream THUNDER (see [THUNDER](#thunder)). A full H-Optimus-0 control
+reproduced THUNDER calibration ECE at `3.981`, which rounds to the published `4.0`.
+`ATTACK_BATCH` is no longer a `model.py` setting; preflight rejects adapters that still
+define it.
 
 `MODEL_NAME` is a permanent result identity, not a display label. Preflight binds it to:
 
-- the semantic contents of `model.py`, excluding extraction and attack batch sizes;
+- the semantic contents of `model.py`, excluding the extraction batch size;
 - the bytes of `CHECKPOINT`, its adjacent Nanopath source, and any `MODEL_ASSETS`;
 - the benchmark commits, evaluation drivers, patches, and protocol version.
 
@@ -155,6 +157,20 @@ than two GPU array elements eligible to run concurrently. Do not launch independ
 suite submissions concurrently unless their combined GPU concurrency remains at most
 two.
 
+Run THUNDER with the exact upstream numerics (fp32 encoder, fp32 segmentation token
+cache, TF32 off, PGD fp32 / batch 8) by exporting `THUNDER_OFFICIAL=1` to every stage:
+
+```bash
+THUNDER_OFFICIAL=1 ./submit_suite.sh thunder
+```
+
+Official-mode state lives in `/data/$USER/pathfm-full-evals/thunder_official`, separate
+from default-mode results. The fp32 segmentation cache is about four times the int8 one
+(hundreds of GiB for SegPath at ViT-g width); a segmentation stage checks free space
+before extracting and fails if it is short. Point `THUNDER_SEG_TMP` at a larger
+node-local disk if needed. `THUNDER_ADV_PRECISION` and `THUNDER_ATTACK_BATCH` override
+the PGD settings outside official mode; official mode rejects conflicting values.
+
 Monitor jobs and logs with:
 
 ```bash
@@ -198,6 +214,7 @@ keeps them in their suite output directories.
 ```text
 /data/$USER/pathfm-full-evals/manifests/<MODEL_NAME>.json
 /data/$USER/pathfm-full-evals/thunder/outputs/res/results.csv
+/data/$USER/pathfm-full-evals/thunder_official/outputs/res/results.csv  # THUNDER_OFFICIAL=1
 /data/$USER/pathfm-full-evals/hest/results/<MODEL_NAME>/aggregate.json
 /data/$USER/pathfm-full-evals/cptac/<MODEL_NAME>/aggregate.json
 /data/$USER/pathfm-full-evals/pathorob/results/
@@ -218,15 +235,22 @@ Other paper shot counts and experiments are not run.
 - Classification features are extracted once and reused by KNN, linear probing, and
   SimpleShot.
 - Encoder calls use fp16 and frozen features are saved as fp32.
+- The PGD attack runs in fp32 with attack batch 8, as upstream does. Under fp16 autocast
+  the batch-mean loss scales each input gradient by 1/B, and at large batches most entries
+  underflow to exactly zero, so `sign(grad)` is zero and the attack barely moves
+  (H-Optimus-0 crc F1 drop 4.4 at fp16 / batch 128 versus the leaderboard's 28.9). Each
+  adversarial output records its PGD settings in `pgd_protocol.json`; resuming with
+  different settings fails.
 - KNN, SimpleShot, linear-head execution, and segmentation metrics use equivalent
   vectorized PyTorch implementations. Ties and floating-point rounding can differ from
   NumPy/scikit-learn.
 - Segmentation tokens use symmetric int8 quantization with one fp16 scale per token.
   This avoids hundreds of gigabytes of cache traffic but is not bitwise equivalent to
-  fp32 token caching.
+  fp32 token caching. `THUNDER_OFFICIAL=1` stores fp32 tokens instead.
 - Contiguous token arrays are memory-mapped from job-scoped node-local storage; small
   caches may stay on the GPU.
 - Segmentation decoder matmuls use TF32. Frozen classification probes remain fp32.
+  `THUNDER_OFFICIAL=1` disables TF32 everywhere and runs the encoder in fp32.
 - The leaderboard's point estimates are retained; 3,000-sample confidence intervals and
   online mask visualization are omitted.
 - SegPath epithelial and lymphocyte tasks retain the official 9- and 21-epoch overrides;
