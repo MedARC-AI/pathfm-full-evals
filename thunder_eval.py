@@ -2,6 +2,9 @@
 # probing/calibration, 16-shot SimpleShot, adversarial attack; four segmentation
 # datasets with the official SegPath epoch overrides.
 # https://mics-lab.github.io/thunder/leaderboards/
+#
+# PGD runs in fp32 with attack batch 8 (upstream); THUNDER_OFFICIAL=1 runs every stage with the
+# upstream numerics (fp32 encoder, fp32 segmentation cache, TF32 off). See thunder_numerics.py.
 
 import atexit
 import json
@@ -13,10 +16,14 @@ import time
 from pathlib import Path
 
 from run_manifest import read_model_settings, verify_manifest
+from thunder_numerics import resolve
 
+NUMERICS = resolve(os.environ)
+OFFICIAL = NUMERICS["official"]
 DATA_ROOT = "/data/thunder-data"
 RUN_ROOT = f"/data/{os.environ['USER']}/pathfm-full-evals"
-WORK_ROOT = f"{RUN_ROOT}/thunder"
+WORK_NAME = "thunder_official" if OFFICIAL else "thunder"
+WORK_ROOT = f"{RUN_ROOT}/{WORK_NAME}"
 Path(WORK_ROOT).mkdir(parents=True, exist_ok=True)
 os.environ["THUNDER_BASE_DATA_FOLDER"] = WORK_ROOT
 os.environ["THUNDER_DATA_FOLDER"] = DATA_ROOT
@@ -28,6 +35,11 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 import torch
 from thunder import benchmark
 
+import thunder_numerics
+
+if OFFICIAL:
+    thunder_numerics.install_official(torch)
+
 assert len(sys.argv) >= 2
 mode = sys.argv[1]
 assert mode in (
@@ -37,7 +49,8 @@ assert mode in (
 settings = read_model_settings()
 MODEL_NAME = settings["MODEL_NAME"]
 EXTRACTION_BATCH = settings["EXTRACTION_BATCH"]
-ATTACK_BATCH = settings["ATTACK_BATCH"]
+ATTACK_BATCH = NUMERICS["attack_batch_size"]
+PGD_PROTOCOL = thunder_numerics.pgd_protocol(NUMERICS)
 verify_manifest()
 assert os.environ["RETAIN_EMBEDDINGS"] in ("0", "1")
 RETAIN_EMBEDDINGS = os.environ["RETAIN_EMBEDDINGS"] == "1"
@@ -56,10 +69,17 @@ FAST = True
 MODEL_ID = MODEL_NAME + "_optimized"
 RESULTS = f"{WORK_ROOT}/outputs/res"
 EMBEDDINGS = f"{WORK_ROOT}/embeddings"
+# THUNDER_SEG_TMP moves the job-scoped segmentation token cache off /tmp (the fp32 cache in
+# official mode is ~4x the int8 one). Only the job-scoped leaf directory is ever deleted.
 SEGMENTATION_EMBEDDINGS = (
-    f"/tmp/{os.environ['USER']}/pathfm-full-evals/{os.environ['SLURM_JOB_ID']}/thunder"
+    f"{os.environ.get('THUNDER_SEG_TMP') or '/tmp'}/{os.environ['USER']}/pathfm-full-evals/"
+    f"{os.environ['SLURM_JOB_ID']}/{WORK_NAME}"
     if mode == "segmentation" else "/tmp/pathfm-full-evals"
 )
+# Images across train/val/test, used to size the fp32 segmentation cache before extracting.
+SEG_IMAGES = {
+    "pannuke": 7901, "ocelot": 10608, "segpath_epithelial": 238581, "segpath_lymphocytes": 110457,
+}
 # Cap each extracted dense-feature tensor near the tested ViT-S batch footprint.
 # This preserves large pooled-feature batches while safely accommodating models that
 # return wider or denser segmentation tokens.
@@ -81,6 +101,14 @@ if mode == "summary":
     aggregate = frame[(frame["model"] == MODEL_ID) & frame["dataset"].isin(expected)]
     assert len(aggregate) == len(expected) and set(aggregate["dataset"]) == expected
     assert aggregate["metric_score"].notna().all()
+    pgd = {
+        json.dumps(json.loads(Path(
+            f"{RESULTS}/{dataset}/{MODEL_ID}/adversarial_attack/frozen/pgd_protocol.json"
+        ).read_text()), sort_keys=True)
+        for dataset in CLS_DATASETS
+    }
+    assert len(pgd) == 1, f"adversarial outputs mix PGD settings: {sorted(pgd)}"
+    print(f"[{MODEL_ID}] official={OFFICIAL} pgd={pgd.pop()}", flush=True)
     print(aggregate[["dataset", "metric", "metric_score"]].to_string(index=False), flush=True)
     sys.exit(0)
 
@@ -90,7 +118,7 @@ if mode in ("precompute", "precompute_group", "adversarial", "adversarial_group"
     from model import EvalModel
 
     class ThunderModel(PretrainedModel):
-        def __init__(self):
+        def __init__(self, precision):
             super().__init__()
             self.encoder = EvalModel()
             self.name = self.encoder.name + "_optimized"
@@ -98,17 +126,25 @@ if mode in ("precompute", "precompute_group", "adversarial", "adversarial_group"
             self.emb_dim = self.encoder.classification_dim
             self.emb_dim_seg = self.encoder.segmentation_dim
             self.vlm = False
+            self.autocast = thunder_numerics.autocast_dtype(torch, precision)
+            if OFFICIAL:
+                dtypes = {parameter.dtype for parameter in self.encoder.parameters()}
+                assert self.autocast is None and dtypes == {torch.float32}, dtypes
 
         def get_transform(self):
             return self.encoder.transform(timm_style=True)
 
+        def _features(self, method, images):
+            with torch.autocast("cuda", self.autocast or torch.float16, enabled=self.autocast is not None):
+                features = method(images)
+            assert not OFFICIAL or features.dtype == torch.float32, features.dtype
+            return features.float()
+
         def get_linear_probing_embeddings(self, images):
-            with torch.autocast("cuda", torch.float16):
-                return self.encoder.classification_features(images).float()
+            return self._features(self.encoder.classification_features, images)
 
         def get_segmentation_embeddings(self, images):
-            with torch.autocast("cuda", torch.float16):
-                return self.encoder.segmentation_features(images).float()
+            return self._features(self.encoder.segmentation_features, images)
 
         def forward(self, images):
             return self.get_linear_probing_embeddings(images)
@@ -146,7 +182,7 @@ if FAST:
         "adaptation.batch_size": 64,
     })
 else:
-    KWARGS["task.attack_batch_size"] = 32
+    KWARGS["task.attack_batch_size"] = ATTACK_BATCH
 
 
 if mode == "cleanup":
@@ -185,8 +221,11 @@ else:
     assert mode == "segmentation" and index < len(SEG_DATASETS)
     indices = [index]
 
+if OFFICIAL:
+    thunder_numerics.check(torch, mode)
+
 if mode in ("precompute", "precompute_group"):
-    model = ThunderModel()
+    model = ThunderModel(NUMERICS["encoder_precision"])
     for index in indices:
         dataset = CLS_DATASETS[index]
         cache = f"{EMBEDDINGS}/{dataset}/{MODEL_ID}"
@@ -231,12 +270,17 @@ elif mode in ("cached_probe", "cached_group"):
             print(f"[{MODEL_ID}/{dataset}/{task}] done", flush=True)
 
 elif mode in ("adversarial", "adversarial_group"):
-    model = ThunderModel()
+    model = ThunderModel(NUMERICS["adversarial_precision"])
+    print(f"[{MODEL_ID}] PGD {PGD_PROTOCOL}", flush=True)
     for index in indices:
         dataset = CLS_DATASETS[index]
         output = f"{RESULTS}/{dataset}/{MODEL_ID}/adversarial_attack/frozen/outputs.json"
+        protocol = Path(output).with_name("pgd_protocol.json")
         if os.path.exists(output):
             json.loads(Path(output).read_text())
+            assert protocol.exists() and json.loads(protocol.read_text()) == PGD_PROTOCOL, (
+                f"{output} was produced with different PGD settings than {PGD_PROTOCOL}"
+            )
             print(f"[{MODEL_ID}/{dataset}/adversarial_attack] already complete", flush=True)
             continue
         assert os.path.exists(
@@ -249,6 +293,7 @@ elif mode in ("adversarial", "adversarial_group"):
         )
         assert os.path.exists(output)
         json.loads(Path(output).read_text())
+        protocol.write_text(json.dumps(PGD_PROTOCOL, sort_keys=True) + "\n")
         print(
             f"[{MODEL_ID}/{dataset}/adversarial_attack] done in "
             f"{(time.time() - started) / 60:.1f} min",
@@ -257,7 +302,8 @@ elif mode in ("adversarial", "adversarial_group"):
 
 else:
     assert mode == "segmentation" and len(sys.argv) == 3
-    torch.set_float32_matmul_precision("high")
+    if not OFFICIAL:
+        torch.set_float32_matmul_precision("high")
     dataset = SEG_DATASETS[index]
     cache = f"{SEGMENTATION_EMBEDDINGS}/{dataset}/{MODEL_ID}"
     legacy_cache = f"{EMBEDDINGS}/{dataset}/{MODEL_ID}"
@@ -280,7 +326,16 @@ else:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(128 + signal.SIGINT))
     started = time.time()
-    model = ThunderModel()
+    model = ThunderModel(NUMERICS["encoder_precision"])
+    if OFFICIAL and not os.path.exists(f"{cache}/.done"):
+        # Fail before extraction rather than when the disk fills mid-way.
+        need = SEG_IMAGES[dataset] * model.encoder.segmentation_tokens * model.emb_dim_seg * 4 / 2**30
+        Path(SEGMENTATION_EMBEDDINGS).mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(SEGMENTATION_EMBEDDINGS).free / 2**30
+        assert free >= need * 1.03 + 20, (
+            f"{dataset}: fp32 segmentation cache needs ~{need:.0f} GiB but {SEGMENTATION_EMBEDDINGS} "
+            f"has {free:.0f} GiB free; point THUNDER_SEG_TMP at a larger local disk"
+        )
     segmentation_batch = min(
         EXTRACTION_BATCH,
         MAX_SEGMENTATION_BATCH_VALUES
